@@ -78,6 +78,35 @@ const MAX_KEYS_LENGTH = parseInt(
   process.env.VIBECONTROLS_SESSION_MAX_KEYS_BYTES ?? "4096",
   10,
 );
+const MAX_ENV_VARS = 200;
+const MAX_ENV_KEY_LENGTH = 256;
+const MAX_ENV_VALUE_BYTES = 32 * 1024;
+const MAX_ENV_TOTAL_BYTES = 128 * 1024;
+const ENV_KEY_RE = /^[A-Za-z_][A-Za-z0-9_]*$/;
+const BLOCKED_ENV_KEYS = new Set([
+  "LD_PRELOAD",
+  "LD_LIBRARY_PATH",
+  "LD_AUDIT",
+  "LD_DYNAMIC_WEAK",
+  "LD_ORIGIN_PATH",
+  "DYLD_INSERT_LIBRARIES",
+  "DYLD_LIBRARY_PATH",
+  "DYLD_FRAMEWORK_PATH",
+  "DYLD_FALLBACK_LIBRARY_PATH",
+  "DYLD_FALLBACK_FRAMEWORK_PATH",
+  "NODE_OPTIONS",
+  "BUN_OPTIONS",
+  "BASH_ENV",
+  "ENV",
+  "IFS",
+  "PROMPT_COMMAND",
+  "PS4",
+  "SHELLOPTS",
+  "BASHOPTS",
+  "__PROTO__",
+  "CONSTRUCTOR",
+  "PROTOTYPE",
+]);
 
 // ── Helpers ─────────────────────────────────────────────────────────────
 
@@ -136,6 +165,82 @@ function validateTextBytes(
     return `${label} is too large (max ${maxBytes} bytes)`;
   }
   return null;
+}
+
+function validateEnvironment(env: unknown): {
+  value?: Record<string, string>;
+  error?: string;
+} {
+  if (env === undefined) return { value: undefined };
+  if (typeof env !== "object" || env === null || Array.isArray(env)) {
+    return { error: "Invalid environment: expected key-value map" };
+  }
+
+  const entries = Object.entries(env as Record<string, unknown>);
+  if (entries.length > MAX_ENV_VARS) {
+    return { error: `Too many environment variables (max ${MAX_ENV_VARS})` };
+  }
+
+  const sanitized: Record<string, string> = {};
+  let totalBytes = 0;
+
+  for (const [key, rawValue] of entries) {
+    if (!key || key.length > MAX_ENV_KEY_LENGTH || !ENV_KEY_RE.test(key)) {
+      return { error: "Invalid environment variable name" };
+    }
+    if (BLOCKED_ENV_KEYS.has(key.toUpperCase())) {
+      return { error: `Environment variable "${key}" is not allowed` };
+    }
+    if (typeof rawValue !== "string") {
+      return { error: `Environment variable "${key}" must be a string` };
+    }
+    if (rawValue.includes("\0")) {
+      return {
+        error: `Environment variable "${key}" contains invalid characters`,
+      };
+    }
+    const valueBytes = Buffer.byteLength(rawValue, "utf8");
+    if (valueBytes > MAX_ENV_VALUE_BYTES) {
+      return {
+        error: `Environment variable "${key}" is too large (max ${MAX_ENV_VALUE_BYTES} bytes)`,
+      };
+    }
+    totalBytes += Buffer.byteLength(key, "utf8") + valueBytes;
+    if (totalBytes > MAX_ENV_TOTAL_BYTES) {
+      return {
+        error: `Environment exceeds maximum size (${MAX_ENV_TOTAL_BYTES} bytes)`,
+      };
+    }
+    Object.defineProperty(sanitized, key, {
+      value: rawValue,
+      writable: true,
+      enumerable: true,
+      configurable: true,
+    });
+  }
+
+  return {
+    value: Object.keys(sanitized).length > 0 ? sanitized : undefined,
+  };
+}
+
+function sanitizeSessionForResponse<T>(session: T): T {
+  if (!session || typeof session !== "object") return session;
+  const record = session as Record<string, unknown>;
+  const metadata = record.metadata;
+  if (
+    metadata &&
+    typeof metadata === "object" &&
+    !Array.isArray(metadata) &&
+    "environment" in metadata
+  ) {
+    const safeMeta: Record<string, unknown> = {};
+    for (const [k, v] of Object.entries(metadata as Record<string, unknown>)) {
+      if (k !== "environment") safeMeta[k] = v;
+    }
+    return { ...record, metadata: safeMeta } as T;
+  }
+  return session;
 }
 
 /**
@@ -203,12 +308,14 @@ export function createSessionRoutes(serviceRegistry: SessionServiceRegistry) {
             q.system === "true"
               ? await provider.listSystem()
               : await provider.list();
-          const sessions = includeTerminated
-            ? raw
-            : raw.filter((s) => {
-                const status = (s as { status?: string }).status;
-                return status !== "terminated" && status !== "stopped";
-              });
+          const sessions = (
+            includeTerminated
+              ? raw
+              : raw.filter((s) => {
+                  const status = (s as { status?: string }).status;
+                  return status !== "terminated" && status !== "stopped";
+                })
+          ).map(sanitizeSessionForResponse);
           return { sessions };
         } catch (err) {
           set.status = 500;
@@ -291,7 +398,7 @@ export function createSessionRoutes(serviceRegistry: SessionServiceRegistry) {
               body.tmuxName,
               body.displayName,
             );
-            return { session };
+            return { session: sanitizeSessionForResponse(session) };
           } catch (err) {
             set.status = 500;
             return { error: "Failed to adopt session", details: String(err) };
@@ -528,6 +635,12 @@ export function createSessionRoutes(serviceRegistry: SessionServiceRegistry) {
               }
             }
 
+            const envCheck = validateEnvironment(body.environment);
+            if (envCheck.error) {
+              set.status = 400;
+              return { error: envCheck.error };
+            }
+
             const startDirectory = body.startDirectory ?? body.cwd;
             const safeStartDirectory = startDirectory
               ? (await resolveSafePath(startDirectory, { mustExist: true }))
@@ -538,7 +651,10 @@ export function createSessionRoutes(serviceRegistry: SessionServiceRegistry) {
             if (sessionId) {
               const existing = await provider.get(sessionId);
               if (existing && existing.status === "active") {
-                return { session: existing, reused: true };
+                return {
+                  session: sanitizeSessionForResponse(existing),
+                  reused: true,
+                };
               }
             }
 
@@ -559,6 +675,7 @@ export function createSessionRoutes(serviceRegistry: SessionServiceRegistry) {
               name: sessionName || `vibecontrols-${Date.now()}`,
               command,
               workingDirectory: safeStartDirectory,
+              environment: envCheck.value,
               projectId: body.projectId ?? body.project,
               externalName,
             });
@@ -566,7 +683,10 @@ export function createSessionRoutes(serviceRegistry: SessionServiceRegistry) {
             // Remember which provider owns this session
             sessionProviderMap.set(session.id, provider.name);
 
-            return { session, reused: false };
+            return {
+              session: sanitizeSessionForResponse(session),
+              reused: false,
+            };
           } catch (err) {
             const message = err instanceof Error ? err.message : String(err);
             set.status =
@@ -589,6 +709,7 @@ export function createSessionRoutes(serviceRegistry: SessionServiceRegistry) {
             cwd: t.Optional(t.String()),
             provider: t.Optional(t.String()),
             externalName: t.Optional(t.String({ maxLength: 128 })),
+            environment: t.Optional(t.Record(t.String(), t.String())),
           }),
         },
       )
@@ -613,7 +734,7 @@ export function createSessionRoutes(serviceRegistry: SessionServiceRegistry) {
             return { error: "Session not found" };
           }
 
-          return { session };
+          return { session: sanitizeSessionForResponse(session) };
         } catch (err) {
           set.status = 500;
           return { error: "Failed to get session", details: String(err) };
